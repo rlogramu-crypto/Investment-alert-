@@ -1,0 +1,21 @@
+name: Investment Alert weekly
+
+on:
+  schedule:
+    - cron: "30 3 * * 6"   # Saturday 03:30 UTC = 09:00 IST
+  workflow_dispatch:        # lets you run it manually to test
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - run: python investment_alert.py
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
