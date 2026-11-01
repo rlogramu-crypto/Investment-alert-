@@ -1,0 +1,47 @@
+name: NSE Stock Screener
+
+on:
+  schedule:
+    # Sunday 10:00 IST (04:30 UTC). Your investment alert runs Saturday, so they don't overlap.
+    - cron: "30 4 * * 0"
+  workflow_dispatch:   # lets you run it manually from the Actions tab
+
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Keeps stage-1 data between runs so only stale stocks are re-fetched
+      - name: Restore stage-1 cache
+        uses: actions/cache@v4
+        with:
+          path: info_cache.json
+          key: screener-cache-${{ github.run_id }}
+          restore-keys: screener-cache-
+
+      - name: Run screener
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python stock_screener.py
+
+      - name: Save full results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screener-results
+          path: screener_results.csv
+          if-no-files-found: ignore
