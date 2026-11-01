@@ -4,10 +4,6 @@ stock_screener.py - scans ALL NSE equities and ranks buy candidates using the ch
 Put this file in the same folder as stock_checklist.py.
 Run:  python stock_screener.py
 Env:  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional; prints if missing)
-
-Stage 1: fast filter on every NSE stock using one yfinance call each (cached to disk).
-Stage 2: full checklist (financial statements) only on the survivors.
-Sector-median P/E is computed from the whole universe and used as the peer P/E.
 """
 import io
 import json
@@ -26,7 +22,8 @@ import stock_checklist as sc
 # ---- EDIT THESE -------------------------------------------------------------
 MIN_MARKET_CAP_CR = 2000   # skip small/illiquid stocks (Rs crore)
 TOP_N = 15                 # how many candidates to report
-WORKERS = 6                # parallel requests; lower if Yahoo rate-limits you
+WORKERS = 2                # keep low: Yahoo blocks heavy parallel requests
+MIN_DATA = 300             # need at least this many stocks fetched to rank safely
 CACHE_FILE = "info_cache.json"
 CACHE_DAYS = 6             # reuse stage-1 data younger than this
 # -----------------------------------------------------------------------------
@@ -55,14 +52,16 @@ def load_cache():
 
 
 def fetch_info(sym):
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             i = yf.Ticker(sym + ".NS").info or {}
             keep = ["marketCap", "returnOnEquity", "returnOnAssets", "debtToEquity", "revenueGrowth",
                     "earningsGrowth", "operatingCashflow", "trailingPE", "sector", "industry"]
+            if not i.get("marketCap") and not i.get("trailingPE"):
+                raise ValueError("empty data")
             return {k: i.get(k) for k in keep}
         except Exception:
-            time.sleep(2 * (attempt + 1))
+            time.sleep(5 * (attempt + 1))  # back off when Yahoo pushes back
     return None
 
 
@@ -70,18 +69,19 @@ def stage1_data(symbols):
     cache = load_cache()
     now = time.time()
     todo = [s for s in symbols if s not in cache or now - cache[s]["ts"] > CACHE_DAYS * 86400]
-    print(f"Stage 1: {len(symbols)} stocks, fetching {len(todo)} (rest cached)")
+    print(f"Stage 1: {len(symbols)} stocks, fetching {len(todo)} (rest cached)", flush=True)
 
     def work(s):
-        time.sleep(0.2)
+        time.sleep(0.5)
         return s, fetch_info(s)
 
     with ThreadPoolExecutor(WORKERS) as ex:
         for n, (s, info) in enumerate(ex.map(work, todo), 1):
             if info:
                 cache[s] = {"ts": now, "info": info}
-            if n % 200 == 0:  # save progress so a crash doesn't lose it
+            if n % 100 == 0:  # save progress so nothing is lost
                 json.dump(cache, open(CACHE_FILE, "w"))
+                print(f"  {n}/{len(todo)} done, {len(cache)} cached", flush=True)
     json.dump(cache, open(CACHE_FILE, "w"))
     return {s: cache[s]["info"] for s in symbols if s in cache}
 
@@ -124,17 +124,19 @@ def score(res):
 
 
 def stage2(survivors, infos, peers):
-    print(f"Stage 2: running full checklist on {len(survivors)} stocks")
+    print(f"Stage 2: running full checklist on {len(survivors)} stocks", flush=True)
     results = []
 
     def work(sym):
         i = infos[sym]
         cfg = {"entry": None, "is_bank": is_bank(i), "peer_pe": peers.get(i.get("sector"))}
-        try:
-            time.sleep(0.3)
-            return sc.run_checks(sym, cfg)
-        except Exception:
-            return None
+        for attempt in range(3):
+            try:
+                time.sleep(0.7)
+                return sc.run_checks(sym, cfg)
+            except Exception:
+                time.sleep(5 * (attempt + 1))
+        return None
 
     with ThreadPoolExecutor(WORKERS) as ex:
         for r in ex.map(work, survivors):
@@ -144,10 +146,19 @@ def stage2(survivors, infos, peers):
 
 
 def main():
-    infos = stage1_data(load_universe())
+    universe = load_universe()
+    infos = stage1_data(universe)
+
+    if len(infos) < MIN_DATA:
+        msg = (f"NSE screen incomplete: only {len(infos)} of {len(universe)} stocks fetched "
+               f"(Yahoo is rate-limiting). Progress is saved; the next run will continue.")
+        print(msg)
+        sc.send_telegram(msg)
+        return  # exit cleanly so the cache is saved
+
     peers = sector_pe(infos)
     survivors = [s for s, i in infos.items() if passes_stage1(i)]
-    print(f"{len(survivors)} passed stage 1")
+    print(f"{len(survivors)} passed stage 1", flush=True)
 
     results = stage2(survivors, infos, peers)
     ranked = []
@@ -159,7 +170,6 @@ def main():
     ranked.sort(key=lambda x: (-x[0], -x[1]))
     top = ranked[:TOP_N]
 
-    # full CSV for your own sorting
     rows = [{"symbol": r["ticker"], "score": round(s, 2), "checks_run": n, "action": r["action"],
              "price": r["price_line"], "fails": "; ".join(c[0] for c in r["fails"])} for s, n, r in ranked]
     pd.DataFrame(rows).to_csv("screener_results.csv", index=False)
