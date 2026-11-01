@@ -1,43 +1,64 @@
-"""Weekly Telegram report of your watchlist vs your checklist price levels.
+"""Investment Alert: weekly Telegram report of your watchlist vs checklist levels.
 
-Uses the Upstox Analytics Token (read-only, valid 1 year) for prices.
-Never paste your tokens into chats or commit them to GitHub. Set them as
-environment variables (or GitHub Actions secrets):
-
-  UPSTOX_TOKEN   Analytics Token from account.upstox.com/developer/apps
-  TG_TOKEN       Telegram bot token from @BotFather
-  TG_CHAT_ID     Your Telegram chat id
-
-Install: pip install requests
-Schedule: once a week, e.g. Saturday 9:00 IST (prices will be Friday's close).
+Prices come from NSE's website data, with Yahoo Finance as backup.
+Set these as environment variables / GitHub secrets (never paste in chats):
+  TG_TOKEN     Telegram bot token from @BotFather
+  TG_CHAT_ID   Your Telegram chat id
+Install: pip install requests yfinance
 """
 import os
 import requests
 
-UPSTOX_TOKEN = os.environ["UPSTOX_TOKEN"]
 TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 
-# name: ISIN (check on NSE/Screener), plus your levels in rupees
+# NSE symbol and your levels in rupees (from the Alerts tab)
 WATCHLIST = {
-    "SBI":     {"isin": "INE062A01020", "buy": 800,  "review": 720,  "stop": 600,  "trim": 1100},
-    "Infosys": {"isin": "INE009A01021", "buy": 1500, "review": 1350, "stop": 1200, "trim": None},
+    "SBIN":    {"buy": 800,  "review": 720,  "stop": 600,  "trim": 1100},
+    "INFY":    {"buy": 1500, "review": 1350, "stop": 1200, "trim": None},
 }
 
-def get_prices():
-    keys = ",".join(f"NSE_EQ|{w['isin']}" for w in WATCHLIST.values())
-    r = requests.get(
-        "https://api.upstox.com/v3/market-quote/ltp",
-        params={"instrument_key": keys},
-        headers={"Authorization": f"Bearer {UPSTOX_TOKEN}", "Accept": "application/json"},
-        timeout=20,
-    )
-    r.raise_for_status()
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept": "application/json,text/html,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+def nse_prices(symbols):
+    """Unofficial NSE endpoint. Needs a cookie from the home page first."""
+    s = requests.Session()
+    s.headers.update(HEADERS)
+    s.get("https://www.nseindia.com", timeout=20)
     out = {}
-    for item in r.json().get("data", {}).values():
-        # match by ISIN contained in the instrument token, e.g. NSE_EQ|INE062A01020
-        out[item.get("instrument_token", "")] = item.get("last_price")
+    for sym in symbols:
+        try:
+            r = s.get(f"https://www.nseindia.com/api/quote-equity?symbol={sym}", timeout=20)
+            r.raise_for_status()
+            out[sym] = float(r.json()["priceInfo"]["lastPrice"])
+        except Exception:
+            pass
     return out
+
+def yahoo_prices(symbols):
+    import yfinance as yf
+    out = {}
+    for sym in symbols:
+        try:
+            hist = yf.Ticker(f"{sym}.NS").history(period="5d")
+            if not hist.empty:
+                out[sym] = float(hist["Close"].iloc[-1])
+        except Exception:
+            pass
+    return out
+
+def get_prices():
+    syms = list(WATCHLIST)
+    prices = nse_prices(syms)
+    missing = [s for s in syms if s not in prices]
+    if missing:
+        prices.update(yahoo_prices(missing))
+    return prices
 
 def status(price, lv):
     if price <= lv["stop"]:
@@ -53,13 +74,13 @@ def status(price, lv):
 def main():
     prices = get_prices()
     lines = ["Investment Alert: weekly stock check"]
-    for name, lv in WATCHLIST.items():
-        price = prices.get(f"NSE_EQ|{lv['isin']}")
+    for sym, lv in WATCHLIST.items():
+        price = prices.get(sym)
         if price is None:
-            lines.append(f"{name}: price not found, check ISIN")
+            lines.append(f"{sym}: price not found, check the symbol")
             continue
         gap = (price / lv["buy"] - 1) * 100
-        lines.append(f"{name}: Rs {price:.2f} ({gap:+.1f}% vs buy level {lv['buy']})\n  {status(price, lv)}")
+        lines.append(f"{sym}: Rs {price:.2f} ({gap:+.1f}% vs buy level {lv['buy']})\n  {status(price, lv)}")
     lines.append("\nRescore any stock that reported results this week.")
     requests.post(
         f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
