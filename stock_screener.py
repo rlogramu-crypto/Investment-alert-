@@ -1,215 +1,179 @@
 """
-stock_checklist.py - automatic buy / hold / accumulate / exit checklist for NSE stocks.
-Data: yfinance (free). Alerts: Telegram (same secrets as investment_alert.py).
+stock_screener.py - scans ALL NSE equities and ranks buy candidates using the checklist.
 
-Setup:  pip install yfinance requests pandas
-Env:    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID  (optional; prints to console if missing)
-Run:    python stock_checklist.py
+Put this file in the same folder as stock_checklist.py.
+Run:  python stock_screener.py
+Env:  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional; prints if missing)
+
+Stage 1: fast filter on every NSE stock using one yfinance call each (cached to disk).
+Stage 2: full checklist (financial statements) only on the survivors.
+Sector-median P/E is computed from the whole universe and used as the peer P/E.
 """
+import io
+import json
 import os
-import sys
-import requests
+import statistics
+import time
+from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
+
 import pandas as pd
+import requests
 import yfinance as yf
 
-# ---- EDIT THIS -------------------------------------------------------------
-# entry   = your buy price (None if you haven't bought yet)
-# is_bank = True for banks/NBFCs (skips debt checks, flags manual ROA/NPA review)
-# peer_pe = rough peer-average P/E you want to compare against (None to skip)
-WATCHLIST = {
-    "NESTLEIND": {"entry": None, "is_bank": False, "peer_pe": None},
-    # "HDFCBANK": {"entry": 1700, "is_bank": True, "peer_pe": 18},
-}
-POSITION_CAP_PCT = 10      # max % of portfolio in one stock (manual check reminder)
-STOP_LOSS_PCT = 22         # exit review if price is this % below entry
-ACCUMULATE_DROP = (10, 20) # add-more zone, % below entry
-# ----------------------------------------------------------------------------
+import stock_checklist as sc
 
-PASS, FAIL, NA = "PASS", "FAIL", "MANUAL"
+# ---- EDIT THESE -------------------------------------------------------------
+MIN_MARKET_CAP_CR = 2000   # skip small/illiquid stocks (Rs crore)
+TOP_N = 15                 # how many candidates to report
+WORKERS = 6                # parallel requests; lower if Yahoo rate-limits you
+CACHE_FILE = "info_cache.json"
+CACHE_DAYS = 6             # reuse stage-1 data younger than this
+# -----------------------------------------------------------------------------
+
+NSE_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 
 
-def series(df, names):
-    """Return a row from a yfinance statement as a float Series, oldest -> newest."""
-    if df is None or df.empty:
-        return None
-    for n in names:
-        if n in df.index:
-            s = df.loc[n].dropna().astype(float)
-            return s.sort_index() if len(s) else None
+def load_universe():
+    """All NSE EQ-series symbols. If NSE blocks the download, save the CSV as EQUITY_L.csv beside this file."""
+    if os.path.exists("EQUITY_L.csv"):
+        df = pd.read_csv("EQUITY_L.csv")
+    else:
+        r = requests.get(NSE_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+        r.raise_for_status()
+        df = pd.read_csv(io.StringIO(r.text))
+    df.columns = [c.strip() for c in df.columns]
+    df = df[df["SERIES"].str.strip() == "EQ"]
+    return df["SYMBOL"].str.strip().tolist()
+
+
+def load_cache():
+    if os.path.exists(CACHE_FILE):
+        with open(CACHE_FILE) as f:
+            return json.load(f)
+    return {}
+
+
+def fetch_info(sym):
+    for attempt in range(3):
+        try:
+            i = yf.Ticker(sym + ".NS").info or {}
+            keep = ["marketCap", "returnOnEquity", "returnOnAssets", "debtToEquity", "revenueGrowth",
+                    "earningsGrowth", "operatingCashflow", "trailingPE", "sector", "industry"]
+            return {k: i.get(k) for k in keep}
+        except Exception:
+            time.sleep(2 * (attempt + 1))
     return None
 
 
-def cagr(s):
-    if s is None or len(s) < 2 or s.iloc[0] <= 0 or s.iloc[-1] <= 0:
-        return None
-    years = len(s) - 1
-    return (s.iloc[-1] / s.iloc[0]) ** (1 / years) - 1
+def stage1_data(symbols):
+    cache = load_cache()
+    now = time.time()
+    todo = [s for s in symbols if s not in cache or now - cache[s]["ts"] > CACHE_DAYS * 86400]
+    print(f"Stage 1: {len(symbols)} stocks, fetching {len(todo)} (rest cached)")
+
+    def work(s):
+        time.sleep(0.2)
+        return s, fetch_info(s)
+
+    with ThreadPoolExecutor(WORKERS) as ex:
+        for n, (s, info) in enumerate(ex.map(work, todo), 1):
+            if info:
+                cache[s] = {"ts": now, "info": info}
+            if n % 200 == 0:  # save progress so a crash doesn't lose it
+                json.dump(cache, open(CACHE_FILE, "w"))
+    json.dump(cache, open(CACHE_FILE, "w"))
+    return {s: cache[s]["info"] for s in symbols if s in cache}
 
 
-def check(label, ok, detail=""):
-    status = NA if ok is None else (PASS if ok else FAIL)
-    return (label, status, detail)
+def is_bank(info):
+    ind = (info.get("industry") or "").lower()
+    return "bank" in ind or "credit services" in ind or "mortgage" in ind
 
 
-def run_checks(ticker, cfg):
-    t = yf.Ticker(ticker + ".NS")
-    info = t.info or {}
-    inc, bs, cf = t.income_stmt, t.balance_sheet, t.cashflow
-    qinc = t.quarterly_income_stmt
-
-    price = info.get("currentPrice") or info.get("regularMarketPrice")
-    rev = series(inc, ["Total Revenue", "Operating Revenue"])
-    ni = series(inc, ["Net Income", "Net Income Common Stockholders"])
-    ebit = series(inc, ["EBIT", "Operating Income"])
-    interest = series(inc, ["Interest Expense"])
-    ocf = series(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"])
-    debt = series(bs, ["Total Debt"])
-    q_ni = series(qinc, ["Net Income", "Net Income Common Stockholders"])
-    q_rev = series(qinc, ["Total Revenue", "Operating Revenue"])
-
-    entry = []   # buy-entry checks
-    hold = []    # hold / exit checks
-    is_bank = cfg["is_bank"]
-
-    # ---- 1. BUY ENTRY ----
-    g = cagr(rev)
-    entry.append(check("Sales growth >=10%/yr", None if g is None else g >= 0.10,
-                       "n/a" if g is None else f"{g:.1%} CAGR ({len(rev)-1}y)"))
-    g = cagr(ni)
-    entry.append(check("Profit growth >=10%/yr", None if g is None else g >= 0.10,
-                       "n/a" if g is None else f"{g:.1%} CAGR ({len(ni)-1}y)"))
-
-    roe = info.get("returnOnEquity")
-    if is_bank:
-        roa = info.get("returnOnAssets")
-        entry.append(check("Bank: ROA >=1%", None if roa is None else roa >= 0.01,
-                           "n/a" if roa is None else f"{roa:.2%}"))
-        entry.append(check("Bank: NPAs (check quarterly deck)", None, "manual"))
-    else:
-        entry.append(check("ROE >=15%", None if roe is None else roe >= 0.15,
-                           "n/a" if roe is None else f"{roe:.1%}"))
-        de = info.get("debtToEquity")  # yfinance gives percent
-        cover = None
-        if ebit is not None and interest is not None and abs(interest.iloc[-1]) > 0:
-            cover = ebit.iloc[-1] / abs(interest.iloc[-1])
-        ok = None
-        if de is not None:
-            ok = de / 100 < 1 or (cover is not None and cover > 3)
-        entry.append(check("Debt/Equity <1 or interest cover >3x", ok,
-                           f"D/E {de/100:.2f}" if de is not None else "n/a"
-                           + (f", cover {cover:.1f}x" if cover else "")))
-
-    if ocf is not None and ni is not None and ni.iloc[-1] > 0:
-        ratio = ocf.iloc[-1] / ni.iloc[-1]
-        entry.append(check("Op. cash flow positive & ~ profit", ocf.iloc[-1] > 0 and ratio >= 0.7,
-                           f"OCF/profit {ratio:.2f}"))
-    else:
-        entry.append(check("Op. cash flow positive & ~ profit", None, "n/a"))
-
-    promoter = info.get("heldPercentInsiders")
-    entry.append(check("Promoter holding stable, no pledging", None,
-                       f"holding ~{promoter:.1%}; pledge/trend: manual (NSE shareholding)"
-                       if promoter else "manual (NSE shareholding)"))
-
+def passes_stage1(info):
+    mc = info.get("marketCap")
+    if not mc or mc / 1e7 < MIN_MARKET_CAP_CR:
+        return False
+    if (info.get("revenueGrowth") or -1) < 0.10 or (info.get("earningsGrowth") or -1) <= 0:
+        return False
     pe = info.get("trailingPE")
-    peer = cfg.get("peer_pe")
-    entry.append(check("P/E in line with peers", None if (pe is None or not peer) else pe <= peer * 1.1,
-                       f"P/E {pe:.1f}" + (f" vs peers {peer}" if peer else " (set peer_pe)")
-                       if pe else "n/a"))
-    entry.append(check("5-yr avg P/E comparison", None, "manual (Screener/Trendlyne)"))
-
-    if q_ni is not None and len(q_ni) >= 3:
-        last3 = q_ni.iloc[-3:]
-        ok = last3.is_monotonic_increasing or last3.iloc[-1] >= last3.mean()
-        entry.append(check("Last 2-3 quarters stable/improving", ok,
-                           "profit: " + ", ".join(f"{x/1e7:.0f}cr" for x in last3)))
-    else:
-        entry.append(check("Last 2-3 quarters stable/improving", None, "n/a"))
-    entry.append(check("One-line growth thesis written", None, "manual"))
-    entry.append(check(f"Position <= {POSITION_CAP_PCT}% of portfolio; first tranche 30-50%", None, "manual"))
-
-    # ---- 2/4. HOLD & EXIT ----
-    if q_ni is not None and len(q_ni) >= 4:
-        d = q_ni.diff().dropna().iloc[-3:]
-        falling = int((d < 0).sum())
-        hold.append(check("Profit not falling 2-3 qtrs in a row", falling < 3 if len(d) == 3 else falling < 2,
-                          f"{falling} of last {len(d)} qtrs down"))
-    else:
-        hold.append(check("Profit not falling 2-3 qtrs in a row", None, "n/a"))
-
-    if q_ni is not None and q_rev is not None and len(q_ni) >= 3 and len(q_rev) >= 3:
-        m = (q_ni / q_rev).dropna().iloc[-3:]
-        ok = not (m.iloc[-1] < m.iloc[-2] < m.iloc[-3])
-        hold.append(check("Margins not falling 2+ qtrs", ok,
-                          "net margin: " + ", ".join(f"{x:.1%}" for x in m)))
-    else:
-        hold.append(check("Margins not falling 2+ qtrs", None, "n/a"))
-
-    if debt is not None and ni is not None and len(debt) >= 2 and len(ni) >= 2 and debt.iloc[-2] > 0 and ni.iloc[-2] > 0:
-        dg = debt.iloc[-1] / debt.iloc[-2] - 1
-        ng = ni.iloc[-1] / ni.iloc[-2] - 1
-        hold.append(check("Debt not rising faster than earnings", dg <= max(ng, 0),
-                          f"debt {dg:+.0%} vs profit {ng:+.0%}"))
-    else:
-        hold.append(check("Debt not rising faster than earnings", None, "n/a"))
-
-    hold.append(check("No governance red flags (auditor, RPTs, filings)", None, "manual"))
-    hold.append(check("Mgmt commentary matches results", None, "manual"))
-
-    # ---- price vs entry: accumulate / stop-loss ----
-    action = "WATCH"
-    price_line = f"Price Rs {price:,.2f}" if price else "Price n/a"
-    if cfg.get("entry") and price:
-        chg = (price / cfg["entry"] - 1) * 100
-        price_line += f" ({chg:+.1f}% vs entry {cfg['entry']})"
-        if chg <= -STOP_LOSS_PCT:
-            action = "STOP-LOSS REVIEW"
-        elif -ACCUMULATE_DROP[1] <= chg <= -ACCUMULATE_DROP[0]:
-            action = "ACCUMULATE ZONE (only if thesis intact)"
-
-    all_fails = [c for c in entry + hold if c[1] == FAIL]
-    hold_fails = [c for c in hold if c[1] == FAIL]
-    if cfg.get("entry"):
-        if action == "WATCH":
-            action = "REVIEW / TRIM" if len(hold_fails) >= 2 else "HOLD"
-    else:
-        passed = sum(c[1] == PASS for c in entry)
-        auto = sum(c[1] != NA for c in entry)
-        action = "BUY CANDIDATE" if auto and passed / auto >= 0.8 and not hold_fails else "NOT YET"
-
-    return {"ticker": ticker, "price_line": price_line, "action": action,
-            "entry": entry, "hold": hold, "fails": all_fails}
+    if not pe or pe <= 0:
+        return False
+    if is_bank(info):
+        return (info.get("returnOnAssets") or 0) >= 0.01
+    if (info.get("returnOnEquity") or 0) < 0.15:
+        return False
+    de = info.get("debtToEquity")
+    return de is None or de < 100  # yfinance reports percent
 
 
-def fmt(res):
-    icon = {PASS: "✅", FAIL: "❌", NA: "📝"}
-    lines = [f"*{res['ticker']}* - {res['action']}", res["price_line"], "", "Entry checks"]
-    lines += [f"{icon[s]} {l} - {d}" for l, s, d in res["entry"]]
-    lines += ["", "Hold / exit checks"]
-    lines += [f"{icon[s]} {l} - {d}" for l, s, d in res["hold"]]
-    return "\n".join(lines)
+def sector_pe(infos):
+    by = defaultdict(list)
+    for i in infos.values():
+        pe = i.get("trailingPE")
+        if i.get("sector") and pe and 0 < pe < 200:
+            by[i["sector"]].append(pe)
+    return {k: statistics.median(v) for k, v in by.items() if len(v) >= 5}
 
 
-def send_telegram(text):
-    token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
-    if not token or not chat:
-        print(text)
-        return
-    for i in range(0, len(text), 4000):
-        requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                      data={"chat_id": chat, "text": text[i:i + 4000], "parse_mode": "Markdown"},
-                      timeout=20)
+def score(res):
+    auto = [c for c in res["entry"] if c[1] != sc.NA]
+    passed = sum(c[1] == sc.PASS for c in auto)
+    return passed / len(auto) if auto else 0, len(auto)
+
+
+def stage2(survivors, infos, peers):
+    print(f"Stage 2: running full checklist on {len(survivors)} stocks")
+    results = []
+
+    def work(sym):
+        i = infos[sym]
+        cfg = {"entry": None, "is_bank": is_bank(i), "peer_pe": peers.get(i.get("sector"))}
+        try:
+            time.sleep(0.3)
+            return sc.run_checks(sym, cfg)
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(WORKERS) as ex:
+        for r in ex.map(work, survivors):
+            if r:
+                results.append(r)
+    return results
 
 
 def main():
-    out = []
-    for tk, cfg in WATCHLIST.items():
-        try:
-            out.append(fmt(run_checks(tk, cfg)))
-        except Exception as e:
-            out.append(f"*{tk}* - check failed: {e}")
-    send_telegram("\n\n------\n\n".join(out))
+    infos = stage1_data(load_universe())
+    peers = sector_pe(infos)
+    survivors = [s for s, i in infos.items() if passes_stage1(i)]
+    print(f"{len(survivors)} passed stage 1")
+
+    results = stage2(survivors, infos, peers)
+    ranked = []
+    for r in results:
+        hold_fail = [c for c in r["hold"] if c[1] == sc.FAIL]
+        s, n = score(r)
+        if not hold_fail and n >= 5:
+            ranked.append((s, n, r))
+    ranked.sort(key=lambda x: (-x[0], -x[1]))
+    top = ranked[:TOP_N]
+
+    # full CSV for your own sorting
+    rows = [{"symbol": r["ticker"], "score": round(s, 2), "checks_run": n, "action": r["action"],
+             "price": r["price_line"], "fails": "; ".join(c[0] for c in r["fails"])} for s, n, r in ranked]
+    pd.DataFrame(rows).to_csv("screener_results.csv", index=False)
+
+    lines = [f"*NSE screen* - {len(infos)} scanned, {len(survivors)} passed filters, {len(ranked)} clean",
+             "Top candidates (score = share of auto checks passed):", ""]
+    for s, n, r in top:
+        lines.append(f"*{r['ticker']}* {s:.0%} of {n} - {r['price_line']}")
+        if r["fails"]:
+            lines.append("   fails: " + ", ".join(c[0] for c in r["fails"]))
+    lines += ["", "Still do the manual checks (pledging, governance, thesis, 5-yr P/E) before buying.",
+              "Run stock_checklist.py with a ticker for the full detail."]
+    sc.send_telegram("\n".join(lines))
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
