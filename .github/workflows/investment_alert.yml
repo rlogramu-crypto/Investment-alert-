@@ -13,9 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests
+      - run: pip install requests yfinance
       - run: python investment_alert.py
         env:
-          UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
