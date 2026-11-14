@@ -35,6 +35,7 @@ jobs:
           # Your repo's secret names are TG_TOKEN and TG_CHAT_ID.
           TELEGRAM_BOT_TOKEN: ${{ secrets.TG_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN || secrets.UPSTOX_TOKEN }}
         run: python stock_screener.py
 
       - name: Save full results
