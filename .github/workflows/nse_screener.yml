@@ -32,10 +32,9 @@ jobs:
 
       - name: Run screener
         env:
-          # The part after "secrets." must match your secret names EXACTLY.
-          # Copy the names from your old investment alert workflow if different.
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Tries several common secret names so a mismatch is unlikely.
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN || secrets.BOT_TOKEN || secrets.TG_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || secrets.CHAT_ID || secrets.TG_CHAT_ID || secrets.TELEGRAM_CHATID }}
         run: python stock_screener.py
 
       - name: Save full results
