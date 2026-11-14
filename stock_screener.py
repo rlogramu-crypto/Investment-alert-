@@ -29,6 +29,8 @@ CACHE_DAYS = 6             # reuse stage-1 data younger than this
 # -----------------------------------------------------------------------------
 
 NSE_URL = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
+UPSTOX_TOKEN = os.getenv("UPSTOX_ANALYTICS_TOKEN", "")
+ISIN_MAP = {}   # symbol -> ISIN, filled from the NSE list
 
 
 def load_universe():
@@ -41,6 +43,8 @@ def load_universe():
         df = pd.read_csv(io.StringIO(r.text))
     df.columns = [c.strip() for c in df.columns]
     df = df[df["SERIES"].str.strip() == "EQ"]
+    if "ISIN NUMBER" in df.columns:
+        ISIN_MAP.update(dict(zip(df["SYMBOL"].str.strip(), df["ISIN NUMBER"].astype(str).str.strip())))
     return df["SYMBOL"].str.strip().tolist()
 
 
@@ -123,6 +127,60 @@ def score(res):
     return passed / len(auto) if auto else 0, len(auto)
 
 
+def promoter_check(sym):
+    """Promoter trend from Upstox share-holdings API. Returns a check tuple, or None if unavailable."""
+    isin = ISIN_MAP.get(sym)
+    if not isin or not UPSTOX_TOKEN:
+        return None
+    try:
+        r = requests.get(f"https://api.upstox.com/v2/fundamentals/{isin}/share-holdings",
+                         headers={"Accept": "application/json", "Authorization": f"Bearer {UPSTOX_TOKEN}"},
+                         timeout=20)
+        if r.status_code != 200:
+            print(f"Upstox share-holdings {sym}: HTTP {r.status_code}", flush=True)
+            return None
+        data = {d["category"]: d.get("history") or [] for d in r.json().get("data", [])}
+
+        def newest_first(h):
+            try:
+                return sorted(h, key=lambda x: pd.to_datetime(x["period"], format="%b %Y"), reverse=True)
+            except Exception:
+                return h
+
+        p = newest_first(data.get("promoters", []))
+        if len(p) < 2:
+            return None
+        old = p[min(len(p) - 1, 4)]
+        n = min(len(p) - 1, 4)
+        chg = p[0]["value"] - old["value"]
+        detail = f"promoters {p[0]['value']:.1f}% ({p[0]['period']}), {chg:+.2f}pp over {n} qtrs"
+        for key, name in (("fii", "FII"), ("mutual_funds", "MF")):
+            h = newest_first(data.get(key, []))
+            if len(h) >= 2:
+                o = h[min(len(h) - 1, 4)]
+                detail += f"; {name} {h[0]['value']:.1f}% ({h[0]['value'] - o['value']:+.1f}pp)"
+        return ("Promoter holding stable (Upstox)", sc.PASS if chg > -1.0 else sc.FAIL, detail)
+    except Exception as e:
+        print(f"Upstox share-holdings {sym}: {e}", flush=True)
+        return None
+
+
+def add_promoter_checks(top):
+    """Replace the manual promoter line with a real check for the top stocks; pledging stays manual."""
+    for s_, n_, r in top:
+        res = promoter_check(r["ticker"])
+        time.sleep(0.4)
+        if not res:
+            continue
+        for idx, c in enumerate(r["entry"]):
+            if c[0].startswith("Promoter holding"):
+                r["entry"][idx] = res
+                r["entry"].insert(idx + 1, ("Promoter pledging", sc.NA, "manual (Screener.in / NSE)"))
+                break
+        if res[1] == sc.FAIL:
+            r["fails"].append(res)
+
+
 def stage2(survivors, infos, peers):
     print(f"Stage 2: running full checklist on {len(survivors)} stocks", flush=True)
     results = []
@@ -169,6 +227,7 @@ def main():
             ranked.append((s, n, r))
     ranked.sort(key=lambda x: (-x[0], -x[1]))
     top = ranked[:TOP_N]
+    add_promoter_checks(top)
 
     rows = [{"symbol": r["ticker"], "score": round(s, 2), "checks_run": n, "action": r["action"],
              "price": r["price_line"], "fails": "; ".join(c[0] for c in r["fails"])} for s, n, r in ranked]
