@@ -32,9 +32,9 @@ jobs:
 
       - name: Run screener
         env:
-          # Tries several common secret names so a mismatch is unlikely.
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN || secrets.BOT_TOKEN || secrets.TG_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || secrets.CHAT_ID || secrets.TG_CHAT_ID || secrets.TELEGRAM_CHATID }}
+          # Your repo's secret names are TG_TOKEN and TG_CHAT_ID.
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TG_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python stock_screener.py
 
       - name: Save full results
