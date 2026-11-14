@@ -1,9 +1,8 @@
 """
 stock_screener.py - scans ALL NSE equities and ranks buy candidates using the checklist.
+Then sends the full checklist report for each top stock.
 
 Put this file in the same folder as stock_checklist.py.
-Run:  python stock_screener.py
-Env:  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional; prints if missing)
 """
 import io
 import json
@@ -22,6 +21,7 @@ import stock_checklist as sc
 # ---- EDIT THESE -------------------------------------------------------------
 MIN_MARKET_CAP_CR = 2000   # skip small/illiquid stocks (Rs crore)
 TOP_N = 15                 # how many candidates to report
+DETAIL_N = 15              # how many get a full checklist message
 WORKERS = 2                # keep low: Yahoo blocks heavy parallel requests
 MIN_DATA = 300             # need at least this many stocks fetched to rank safely
 CACHE_FILE = "info_cache.json"
@@ -174,15 +174,21 @@ def main():
              "price": r["price_line"], "fails": "; ".join(c[0] for c in r["fails"])} for s, n, r in ranked]
     pd.DataFrame(rows).to_csv("screener_results.csv", index=False)
 
+    # Step 1: summary message
     lines = [f"*NSE screen* - {len(infos)} scanned, {len(survivors)} passed filters, {len(ranked)} clean",
              "Top candidates (score = share of auto checks passed):", ""]
     for s, n, r in top:
         lines.append(f"*{r['ticker']}* {s:.0%} of {n} - {r['price_line']}")
         if r["fails"]:
             lines.append("   fails: " + ", ".join(c[0] for c in r["fails"]))
-    lines += ["", "Still do the manual checks (pledging, governance, thesis, 5-yr P/E) before buying.",
-              "Run stock_checklist.py with a ticker for the full detail."]
+    lines += ["", "Detailed checklist for each stock follows.",
+              "Still do the manual checks (pledging, governance, thesis, 5-yr P/E) before buying."]
     sc.send_telegram("\n".join(lines))
+
+    # Step 2: full checklist report for each shortlisted stock
+    for s, n, r in top[:DETAIL_N]:
+        sc.send_telegram(sc.fmt(r))
+        time.sleep(1)  # avoid Telegram flood limits
 
 
 if __name__ == "__main__":
