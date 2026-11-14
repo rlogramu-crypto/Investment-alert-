@@ -1,6 +1,6 @@
 """
-stock_screener.py - scans ALL NSE equities and ranks buy candidates using the checklist.
-Then sends the full checklist report for each top stock.
+stock_screener.py - scans ALL NSE equities, ranks buy candidates with the checklist,
+then sends a summary, a full checklist message for the top 15, and the CSV to Telegram.
 
 Put this file in the same folder as stock_checklist.py.
 """
@@ -20,8 +20,8 @@ import stock_checklist as sc
 
 # ---- EDIT THESE -------------------------------------------------------------
 MIN_MARKET_CAP_CR = 2000   # skip small/illiquid stocks (Rs crore)
-TOP_N = 15                 # how many candidates to report
-DETAIL_N = 15              # how many get a full checklist message
+TOP_N = 15                 # stocks listed in the summary message
+DETAIL_N = 15              # stocks that get a full checklist message
 WORKERS = 2                # keep low: Yahoo blocks heavy parallel requests
 MIN_DATA = 300             # need at least this many stocks fetched to rank safely
 CACHE_FILE = "info_cache.json"
@@ -174,21 +174,25 @@ def main():
              "price": r["price_line"], "fails": "; ".join(c[0] for c in r["fails"])} for s, n, r in ranked]
     pd.DataFrame(rows).to_csv("screener_results.csv", index=False)
 
-    # Step 1: summary message
+    # 1) summary message
     lines = [f"*NSE screen* - {len(infos)} scanned, {len(survivors)} passed filters, {len(ranked)} clean",
-             "Top candidates (score = share of auto checks passed):", ""]
+             f"Top {len(top)} candidates (score = share of auto checks passed):", ""]
     for s, n, r in top:
         lines.append(f"*{r['ticker']}* {s:.0%} of {n} - {r['price_line']}")
         if r["fails"]:
             lines.append("   fails: " + ", ".join(c[0] for c in r["fails"]))
-    lines += ["", "Detailed checklist for each stock follows.",
+    lines += ["", "Detailed checklist for each stock follows, then the full CSV.",
               "Still do the manual checks (pledging, governance, thesis, 5-yr P/E) before buying."]
     sc.send_telegram("\n".join(lines))
 
-    # Step 2: full checklist report for each shortlisted stock
+    # 2) full checklist report for each shortlisted stock
     for s, n, r in top[:DETAIL_N]:
         sc.send_telegram(sc.fmt(r))
         time.sleep(1)  # avoid Telegram flood limits
+
+    # 3) the full CSV
+    sc.send_telegram_file("screener_results.csv",
+                          f"Full list: {len(ranked)} stocks that passed the hold/exit checks")
 
 
 if __name__ == "__main__":
