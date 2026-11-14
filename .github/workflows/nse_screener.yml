@@ -2,9 +2,8 @@ name: NSE Stock Screener
 
 on:
   schedule:
-    # Sunday 10:00 IST (04:30 UTC). Your investment alert runs Saturday, so they don't overlap.
-    - cron: "30 4 * * 0"
-  workflow_dispatch:   # lets you run it manually from the Actions tab
+    - cron: "30 4 * * 0"   # Sunday 10:00 IST
+  workflow_dispatch:
 
 jobs:
   screen:
@@ -24,7 +23,6 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # Keeps stage-1 data between runs so only stale stocks are re-fetched
       - name: Restore stage-1 cache
         uses: actions/cache@v4
         with:
@@ -34,6 +32,8 @@ jobs:
 
       - name: Run screener
         env:
+          # The part after "secrets." must match your secret names EXACTLY.
+          # Copy the names from your old investment alert workflow if different.
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python stock_screener.py
