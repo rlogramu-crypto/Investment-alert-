@@ -1,0 +1,65 @@
+name: Stock Option Shortlist
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (print only, no Telegram)"
+        type: boolean
+        default: false
+      run_until:
+        description: "Stop time in IST, HH:MM (earlier = fewer Actions minutes)"
+        required: false
+        default: "15:15"
+      symbols:
+        description: "Optional: only these symbols, comma separated (e.g. SBIN,TATASTEEL)"
+        required: false
+        default: ""
+      skip_symbols:
+        description: "Symbols to skip today (results/news), comma separated"
+        required: false
+        default: ""
+
+  # Automatic start is OFF by default. A full 09:20-15:15 run uses about 355
+  # minutes a day, far above the 2,000 free minutes/month for private repos.
+  # Remove the leading '#' only after you have decided how you will run it.
+  # schedule:
+  #   - cron: "50 3 * * 1-5"   # 09:20 IST, Monday to Friday (GitHub cron is UTC)
+
+concurrency:
+  group: option-shortlist
+  cancel-in-progress: false
+
+jobs:
+  shortlist:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350        # GitHub hard limit for one job is 6 hours (360)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Restore IV history
+        uses: actions/cache@v4
+        with:
+          path: iv_history.json
+          key: iv-history-${{ github.run_id }}
+          restore-keys: iv-history-
+
+      - name: Run shortlist
+        env:
+          UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TG_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          MAX_LOSS_PER_TRADE: ${{ secrets.MAX_LOSS_PER_TRADE }}
+          MAX_ORDER_VALUE: ${{ secrets.MAX_ORDER_VALUE }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RUN_UNTIL: ${{ inputs.run_until }}
+          SYMBOLS: ${{ inputs.symbols }}
+          SKIP_SYMBOLS: ${{ inputs.skip_symbols }}
+        run: python stock_option_shortlist.py
