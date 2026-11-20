@@ -82,9 +82,19 @@ MIN_PREMIUM = cfg("MIN_PREMIUM", 2.0)               # Rs, ignore sub-Rs2 options
 IV_MAX_PCTILE = cfg("IV_MAX_PCTILE", 80.0)          # skip if IV above this pctile
 IV_MIN_HISTORY = cfg("IV_MIN_HISTORY", 10)          # days of IV history needed
 MIN_DAYS_TO_EXPIRY = cfg("MIN_DAYS_TO_EXPIRY", 2)   # avoid expiry-week decay
+def _time_env(name, default):
+    v = os.environ.get(name) or default
+    try:
+        h, m = v.strip().split(":")
+        return dtime(int(h), int(m))
+    except (ValueError, AttributeError):
+        h, m = default.split(":")
+        return dtime(int(h), int(m))
+
+
 FIRST_ENTRY = dtime(9, 30)
-LAST_ENTRY = dtime(14, 45)
-SQUARE_OFF = dtime(15, 15)
+SQUARE_OFF = _time_env("RUN_UNTIL", "15:15")   # bot stops here (use earlier to save Actions minutes)
+LAST_ENTRY = min(dtime(14, 45), SQUARE_OFF)
 
 # YOUR risk limits in Rs. Not invented: if unset, lot sizing is skipped.
 MAX_LOSS_PER_TRADE = cfg("MAX_LOSS_PER_TRADE", 0.0)
@@ -571,6 +581,8 @@ def main():
     ap.add_argument("--test-telegram", action="store_true")
     ap.add_argument("--ignore-time", action="store_true", help="skip time-of-day gates (for testing)")
     a = ap.parse_args()
+    a.dry_run = a.dry_run or os.environ.get("DRY_RUN", "").strip().lower() == "true"
+    a.symbols = a.symbols or os.environ.get("SYMBOLS", "").strip() or None
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     if a.test_telegram:
@@ -595,7 +607,8 @@ def main():
         now = datetime.now(IST)
         t = now.time()
         if t >= SQUARE_OFF and not a.ignore_time:
-            send_telegram("\u23F0 15:15 IST: square off any open intraday positions. Shortlist bot stopped for today.", a.dry_run)
+            send_telegram(f"\u23F0 Shortlist bot stopped for today ({SQUARE_OFF:%H:%M} IST). "
+                          "Square off any open intraday positions by 15:15.", a.dry_run)
             break
         if t < dtime(9, 15) and not a.ignore_time:
             time.sleep(30)
