@@ -96,6 +96,15 @@ FIRST_ENTRY = dtime(9, 30)
 SQUARE_OFF = _time_env("RUN_UNTIL", "15:15")   # bot stops here (use earlier to save Actions minutes)
 LAST_ENTRY = min(dtime(14, 45), SQUARE_OFF)
 
+# Self-stop before GitHub kills the job (workflow timeout is 358 min), so the
+# end-of-run Telegram summary always gets sent. Counted from script start.
+MAX_RUNTIME_MIN = cfg("MAX_RUNTIME_MIN", 350)
+START_MONO = time.monotonic()
+
+# Running stats for the end-of-run Telegram summary
+STATS = {"scans": 0, "movers_min": None, "movers_max": 0, "movers_last": 0,
+         "api_warnings": 0, "scan_errors": 0, "seen": {}}
+
 # YOUR risk limits in Rs. Not invented: if unset, lot sizing is skipped.
 MAX_LOSS_PER_TRADE = cfg("MAX_LOSS_PER_TRADE", 0.0)
 MAX_ORDER_VALUE = cfg("MAX_ORDER_VALUE", 0.0)
@@ -126,6 +135,7 @@ class Upstox:
                 r = self.s.get(BASE + path, params=params, timeout=25)
             except requests.RequestException as e:
                 log.warning("network error %s (try %d)", e, i + 1)
+                STATS["api_warnings"] += 1
                 time.sleep(2 ** i)
                 continue
             if r.status_code == 401:
@@ -463,8 +473,20 @@ def scan(api, ctx, now):
         relvol = (fnum(q.get("volume")) or 0) / (ds["avgv"] * frac) if ds["avgv"] else 0
         if abs(chg) >= MIN_ABS_CHANGE_PCT and relvol >= MIN_REL_VOL:
             cands.append((abs(chg) * min(relvol, 3.0), u, "CALL" if chg > 0 else "PUT"))
+            r = STATS["seen"].setdefault(u["sym"], {"n": 0, "chg": 0.0, "relvol": 0.0, "side": "", "top": 0})
+            r["n"] += 1
+            r["side"] = "CALL" if chg > 0 else "PUT"
+            if abs(chg) >= abs(r["chg"]):
+                r["chg"] = chg
+            r["relvol"] = max(r["relvol"], relvol)
     cands.sort(key=lambda x: -x[0])
+    for _, u, _side in cands[:TOP_N_DEEP]:
+        STATS["seen"][u["sym"]]["top"] += 1
     log.info("%s movers passed stage B; deep-checking top %d", len(cands), TOP_N_DEEP)
+    STATS["scans"] += 1
+    STATS["movers_last"] = len(cands)
+    STATS["movers_max"] = max(STATS["movers_max"], len(cands))
+    STATS["movers_min"] = len(cands) if STATS["movers_min"] is None else min(STATS["movers_min"], len(cands))
 
     alerts = []
     for _, u, side in cands[:TOP_N_DEEP]:
@@ -573,6 +595,30 @@ def prepare(api, today, only_symbols):
             "iv_hist": load_json("iv_history.json", {})}
 
 
+def send_summary(reason, sent, dry_run):
+    """Day-end screener report to Telegram."""
+    alerts = sorted((v, k) for k, v in sent.items() if "|" in k)
+    mins = (time.monotonic() - START_MONO) / 60
+    ms = STATS["movers_min"] if STATS["movers_min"] is not None else "n/a"
+    lines = [f"\U0001F4CA Screener day-end report ({datetime.now(IST):%d %b %Y})",
+             f"\u23F1 Stopped: {reason} | ran {int(mins // 60)}h {int(mins % 60)}m, {STATS['scans']} scans",
+             f"Movers passing Stage B: min {ms} / max {STATS['movers_max']} / last {STATS['movers_last']}",
+             ""]
+    lines.append(f"\U0001F514 Alerts sent: {len(alerts)}")
+    for t, k in alerts:
+        sym, side = k.split("|")
+        lines.append(f"  \u2022 {t} {sym} {side}")
+    seen = sorted(STATS["seen"].items(), key=lambda kv: (-kv[1]["top"], -abs(kv[1]["chg"])))
+    if seen:
+        lines += ["", "\U0001F525 Most persistent movers (scans in top list):"]
+        for sym, r in seen[:10]:
+            lines.append(f"  \u2022 {sym} {r['side']} {r['chg']:+.1f}% | relvol {r['relvol']:.1f}x | {r['top']}/{STATS['scans']} scans")
+        lines.append(f"Total distinct movers today: {len(seen)}")
+    if STATS["api_warnings"] or STATS["scan_errors"]:
+        lines += ["", f"\u26A0\uFE0F Upstox network warnings: {STATS['api_warnings']} | scan errors: {STATS['scan_errors']}"]
+    send_telegram("\n".join(lines), dry_run)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--once", action="store_true", help="single scan, then exit")
@@ -609,6 +655,12 @@ def main():
         if t >= SQUARE_OFF and not a.ignore_time:
             send_telegram(f"\u23F0 Shortlist bot stopped for today ({SQUARE_OFF:%H:%M} IST). "
                           "Square off any open intraday positions by 15:15.", a.dry_run)
+            send_summary(f"reached {SQUARE_OFF:%H:%M} IST", sent, a.dry_run)
+            break
+        if (time.monotonic() - START_MONO) / 60 >= MAX_RUNTIME_MIN and not a.ignore_time:
+            send_telegram("\u26A0\uFE0F Shortlist bot stopping early: hit the GitHub job time limit "
+                          f"({MAX_RUNTIME_MIN:.0f} min). Start a new run if the market is still open.", a.dry_run)
+            send_summary("runtime limit", sent, a.dry_run)
             break
         if t < dtime(9, 15) and not a.ignore_time:
             time.sleep(30)
@@ -645,6 +697,7 @@ def main():
                 raise
             except Exception as e:  # keep the loop alive on a bad scan
                 log.exception("scan failed: %s", e)
+                STATS["scan_errors"] += 1
         if a.once:
             break
         time.sleep(SCAN_EVERY_MIN * 60)
