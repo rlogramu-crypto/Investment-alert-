@@ -62,4 +62,5 @@ jobs:
           RUN_UNTIL: ${{ inputs.run_until || '15:10' }}
           SYMBOLS: ${{ inputs.symbols }}
           SKIP_SYMBOLS: ${{ inputs.skip_symbols }}
+          MAX_RUNTIME_MIN: "350"   # script stops itself + sends summary before the 358 min kill
         run: python stock_option_shortlist.py
