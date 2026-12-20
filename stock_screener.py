@@ -28,6 +28,8 @@ CACHE_DAYS = 6             # reuse stage-1 data younger than this
 POSITION_CAP_PCT = 10      # max % of portfolio in one stock (manual check reminder)
 STOP_LOSS_PCT = 22         # exit review if price is this % below entry
 ACCUMULATE_DROP = (10, 20) # add-more zone, % below entry
+MAX_PEG = 1.5              # valuation: P/E divided by profit growth %. Above this = expensive
+G_SEC_YIELD_PCT = 6.5      # UPDATE: current India 10-year government bond yield (%)
 # -----------------------------------------------------------------------------
 
 
@@ -132,6 +134,21 @@ def run_checks(ticker, cfg):
     entry.append(check("P/E in line with peers", None if (pe is None or not peer) else pe <= peer * 1.1,
                        pe_detail))
     entry.append(check("5-yr avg P/E comparison", None, "manual (Screener/Trendlyne)"))
+
+    # ---- valuation: is the price too high for the growth? ----
+    ni_g = cagr(ni)
+    if pe and ni_g and ni_g > 0:
+        peg = pe / (ni_g * 100)
+        entry.append(check(f"Valuation: PEG <= {MAX_PEG}", peg <= MAX_PEG,
+                           f"PEG {peg:.2f} (P/E {pe:.1f} / profit growth {ni_g:.0%})"))
+    else:
+        entry.append(check(f"Valuation: PEG <= {MAX_PEG}", None, "n/a (no P/E or profit growth)"))
+    if pe and pe > 0:
+        ey = 100 / pe
+        entry.append(check("Earnings yield vs bond yield", ey >= G_SEC_YIELD_PCT * 0.6,
+                           f"earnings yield {ey:.1f}% vs 10y bond {G_SEC_YIELD_PCT}% (needs >= 60% of bond)"))
+    else:
+        entry.append(check("Earnings yield vs bond yield", None, "n/a"))
 
     if q_ni is not None and len(q_ni) >= 3:
         last3 = q_ni.iloc[-3:]
@@ -682,7 +699,9 @@ def main():
     lines = [f"*NSE screen* - {len(infos)} scanned, {len(survivors)} passed filters, {len(ranked)} clean",
              f"Top {len(top)} candidates (score = share of auto checks passed):", ""]
     for s, n, r in top:
-        lines.append(f"*{r['ticker']}* {s:.0%} of {n} - {r['price_line']}")
+        pricey = any(c[0].startswith("Valuation: PEG") and c[1] == FAIL for c in r["entry"])
+        tag = " ⚠️ EXPENSIVE" if pricey else ""
+        lines.append(f"*{r['ticker']}* {s:.0%} of {n} - {r['price_line']}{tag}")
         if r["fails"]:
             lines.append("   fails: " + ", ".join(c[0] for c in r["fails"]))
     lines += ["", "Detailed checklist for each stock follows, then an Upstox cross-check, then the full CSV.",
@@ -699,7 +718,7 @@ def main():
 
     # 4) the full CSV (written after the cross-check so it includes the notes)
     rows = [{"symbol": r["ticker"], "score": round(s, 2), "checks_run": n, "action": r["action"],
-             "price": r["price_line"], "fails": "; ".join(c[0] for c in r["fails"]),
+             "price": r["price_line"], "expensive": any(c[0].startswith("Valuation: PEG") and c[1] == FAIL for c in r["entry"]), "fails": "; ".join(c[0] for c in r["fails"]),
              "upstox_cross_check": r.get("upx_note", "")} for s, n, r in ranked]
     pd.DataFrame(rows).to_csv("screener_results.csv", index=False)
     send_telegram_file("screener_results.csv",
